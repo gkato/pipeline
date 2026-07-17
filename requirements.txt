@@ -1,0 +1,9 @@
+pydantic>=2.6
+PyYAML>=6.0
+openai>=1.30        # local-model client (points at any OpenAI-compatible /v1 backend)
+# anthropic>=0.40   # only if claude.mode = sdk; mode = cli uses the `claude` binary instead
+
+# Gate + test tooling (the deterministic judge — design §9)
+pytest>=8.0
+ruff>=0.4
+mypy>=1.9

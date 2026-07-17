@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Local secrets (see .env.example)
+.env
+
+# Harness runtime state (regenerated per run)
+runs/
+worktrees/
+
+# OS
+.DS_Store

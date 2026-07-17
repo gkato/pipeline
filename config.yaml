@@ -1,0 +1,200 @@
+# Dev orchestration pipeline — configuration.
+# The pipeline is backend-agnostic: anything exposing an OpenAI-compatible /v1
+# endpoint works. Swap backend.base_url + backend.model freely (design §2).
+
+backend:
+  # Examples: LM Studio :1234 | vLLM :8000 | llama.cpp :8080 | Ollama :11434 | TGI :8080
+  base_url: "http://localhost:8000/v1"
+  #model: "gemma4-12b-coder-q8"
+  #model: "Qwen/Qwen3.6-27B-FP8"
+  model: "nvidia/Qwen3.6-27B-NVFP4"
+  api_key: "sk-mlc-AYL0mNslET_0QT5OLagxxHOIU2uXli38"  # local servers ignore this; keep non-empty for the openai SDK
+  temperature: 0.1
+  request_timeout_s: 300
+  max_retries: 0                # 0 = fail a stalled request straight into the coder's own retry
+                                # loop (visible, bounded). >0 lets the openai SDK retry silently,
+                                # multiplying a hung backend by the timeout — looks like a freeze.
+  # Vendor passthrough sent as the request's extra_body. For Qwen3 on vLLM this
+  # disables the slow chain-of-thought ("thinking") mode.
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+
+# The planner MUST keep every task inside this envelope, since we don't assume
+# which model is loaded (design §2). Output is the binding limit.
+envelope:
+  model_size_b_min: 3
+  model_size_b_max: 31
+  context_tokens_min: 64000
+  context_tokens_max: 128000
+  output_tokens_min: 4000
+  output_tokens_max: 8000
+  # Practical cap a task's target file(s) must be rewriteable within (~output_tokens_min).
+  max_loc_per_task: 600
+
+coder:
+  max_attempts: 4               # local-model attempts before escalating to Claude (design §8)
+  forbid_test_edits: true       # reject if the model touches the Claude-authored test_file (§7)
+  forbid_out_of_scope: true     # reject if it touches anything outside target_files
+  # A gate that fails only because a third-party module isn't installed is an ENVIRONMENT gap,
+  # not a coding failure — the local model can't `pip install`. So on a ModuleNotFoundError the
+  # harness installs the module into the venv and re-runs the gate BEFORE judging the test.
+  auto_install_missing: true
+  max_auto_installs: 8          # per task; guards against an unresolvable import looping
+  install_cmd: "{python} -m pip install {package}"   # {python}=venv interpreter, {package}=resolved
+  module_package_map:           # import name -> pip package, only when they differ
+    jwt: "PyJWT[crypto]"
+    psycopg2: "psycopg2-binary"
+    yaml: "PyYAML"
+  # If the local model exhausts its attempts on a task, retry it with Claude (design §8 M3:
+  # escalation-to-Claude) before escalating to a human — the local model can't do every task,
+  # and a hard one shouldn't block the whole backlog. Uses config.claude (the CLI).
+  escalate_to_claude: true
+  claude_max_attempts: 2         # attempt 1: targeted escalation; attempt 2: holistic review
+  # Targeted nudges appended to the escalation feedback when the gate log matches — for
+  # repeatable blind spots that raw retries won't fix. {match} is a case-insensitive substring
+  # of the gate log; {hint} is the steering text. Extend as new recurring traps show up.
+  escalation_hints:
+    - match: "422"
+      hint: >-
+        A FastAPI route returning 422 for a missing/invalid/unauthorized request usually means
+        auth is declared as a required parameter (so FastAPI reports a validation error). Instead,
+        protect the route with a dependency (Depends(...)) that RAISES
+        HTTPException(status_code=401) for a missing/invalid session and
+        HTTPException(status_code=403) for a valid session with the wrong role. Return 200 only on
+        a valid session with the correct role.
+
+# Route an item to a human once it escalates too much, instead of grinding task-by-task
+# (design §11 — mirrors the platform HITL gate). Trips on whichever bound is hit first.
+escalation:
+  max_absolute: 3               # this many escalated tasks in one item -> status=blocked
+  max_ratio: 0.3                # OR this fraction of the item's tasks escalated
+
+# Deterministic gates, fail-fast in this order (design §9).
+# {files} and {test_file} are substituted per task.
+gates:
+  test: "pytest {test_file} -q"
+  lint: "ruff check {files}"
+  format: "ruff format --check {files}"
+  type: "mypy {files}"
+  # eval command is provided per-task by the planner when the task touches an agent/skill.
+  # Source roots (repo-relative) prepended to PYTHONPATH when running gates, resolved against the
+  # worktree. Makes Python tests import the worktree's code under test — NOT the editable-installed
+  # copy pinned to `main` (design §14 isolation). Without this, any task adding a symbol to an
+  # installed package falsely fails its test gate.
+  pythonpath_roots:
+    - "apps/api/src"
+  # A gate command that references none of a task's own files is WHOLE-PROGRAM (frontend
+  # `pnpm -C apps/web lint`/`typecheck` over all of apps/web). Run per-task it deadlocks
+  # incremental work — task T1's typecheck compiles test files for components built by T5/T7.
+  # Deferred: skipped per-task, run ONCE after all the item's tasks pass (every component now
+  # exists, so no forward-refs). Backend gates (`ruff check <file>`) reference the file → scoped,
+  # unaffected. An item-level failure blocks the item rather than integrating broken types.
+  defer_whole_program: true
+  # When the deferred whole-program gate (frontend tsc) fails on a PRODUCT file the coder owns, feed
+  # the compiler errors back to the coder to fix in-loop (local-first, then Claude) instead of
+  # dead-ending at a block — the gate is run once at item end and otherwise never reaches the coder.
+  repair_whole_program: true
+
+git:
+  base_branch: "main"
+  one_commit_per_task: true
+  # Dispatch runs in a per-item worktree cut from base_branch (the git model — design §14),
+  # so `pipe run` never touches the main checkout. One worktree dir per item id.
+  worktrees_dir: "worktrees"
+  # Branch hygiene: at the start of a night run, delete stale local feat/* + prior night/*
+  # branches and close superseded night draft PRs (with their remote branches). A fresh run
+  # rebuilds from main, so those are obsolete — this keeps the repo from accumulating refs.
+  auto_prune_branches: true
+  # Commands run once in a freshly-created worktree BEFORE coding, to provision the dependency
+  # environment a bare git checkout lacks (node_modules is gitignored, so a worktree has none →
+  # vitest gates can't run). {worktree} is substituted. Best-effort; failures are logged, not
+  # fatal. pnpm hardlinks from its global store, so a warm-store install is fast + low-disk.
+  prep_commands:
+    - "pnpm install --frozen-lockfile --prefer-offline"
+
+claude:
+  mode: "cli"                   # cli | sdk
+  cli_cmd: "claude -p --output-format json"   # used in mode=cli
+  # mode=sdk uses ANTHROPIC_API_KEY + the anthropic SDK
+  model: "claude-opus-4-8"
+  # Per-attempt wall-clock ceiling for one `claude -p` call. It's agentic (reads/edits/gates over
+  # many turns), so a real hard-task call runs 20-40 min — hence generous. But WITHOUT a ceiling a
+  # hung call freezes the whole unattended night forever; with it, a stuck call becomes one failed
+  # attempt the coder retries. Raise if legit calls start timing out; lower for faster fail-over.
+  cli_timeout_s: 2400
+
+paths:
+  backlog_dir: "backlog"
+  runs_dir: "runs"
+  # Where spec/ADR artifacts from non-code items land (design §14).
+  docs_dir: "docs/architecture"
+  adr_dir: "docs/adr"
+  # Living per-item reference doc, maintained by PLAN/REVIEW (design §14).
+  reference_doc: "docs/architecture/PROJECT_REFERENCE.md"
+
+plan:
+  # Governing docs that EVERY plan must be loaded with and aligned to. PLAN reads
+  # these into context; each task/plan must cite which objective + architecture
+  # section it serves. REVIEW checks the same (see review.checklist: alignment).
+  # This is what keeps the backlog goals-driven instead of feature-drifting.
+  governing_docs:
+    - "docs/architecture/OBJECTIVES.md"     # goals / objectives
+    - "docs/architecture/ARCHITECTURE.md"   # system architecture
+    - "docs/architecture/DESIGN-SYSTEM.md"  # design system (tokens + components; frontend alignment)
+  # Cap on how much PLAN work one batch run launches (design §12 — hard cost caps). The
+  # scheduler stops launching new PLAN calls once the cap is hit and surfaces how many items
+  # remain unplanned, rather than continuing silently.
+  budget:
+    max_items_per_run: 5        # stop after PLANning this many items in one batch
+    # max_claude_usd: null      # spend-based cap — needs planner token accounting (not yet wired)
+
+plan_review:
+  # Optional visual plan-review gate (design §5). `pipe plan-review <ID>` renders the plan to
+  # HTML (Mermaid task-DAG + task table) and opens it in an annotator for human feedback BEFORE
+  # dispatch. Purely additive — if never invoked, plan -> run is unchanged.
+  tool: "lavish"                # annotator backend (swappable; only 'lavish' wired today)
+  version: "0.1.36"             # PINNED — npx fetches exactly this; never floats (supply chain)
+  mermaid_version: "11"         # pinned CDN mermaid major for the DAG render
+  # Frontend plans embed a Claude-generated UI prototype; if the backlog item carries
+  # figma_refs (frame URLs), the intended frames render beside it. They are rendered via the
+  # Figma MCP: the harness runs inside Claude Code (its "operating system"), which drives the
+  # Claude CLI to fetch each frame through the authenticated MCP session — no personal access
+  # token or REST call. Every pipe command that needs Figma goes through the MCP this way.
+  # The fetch runs headless (`claude -p`), which can't prompt for permission, so it is handed
+  # this explicit --allowedTools allowlist (Figma render tools + curl/write for the PNG). This
+  # is scoped to the Figma fetch only; the coder's shared claude.cli_cmd is untouched.
+  figma_allowed_tools:
+    - "mcp__figma__get_screenshot"
+    - "mcp__figma__download_assets"
+    - "mcp__figma__get_metadata"
+    - "Bash"
+    - "Write"
+    - "Read"
+
+review:
+  # Compliance-first checklist categories the reviewer must report on (design §10).
+  # Order = priority: alignment -> compliance -> security -> correctness -> code quality.
+  # `alignment` = does the change serve plan.governing_docs (goals + architecture)?
+  # Add domain-specific categories here as needed (e.g. privacy/PII, audit, regulatory).
+  checklist: ["alignment", "pii", "audit", "security", "correctness", "code_quality"]
+
+night:
+  # Unattended batch dispatch of the APPROVED, planned backlog (design §18 — "good night,
+  # have fun"). `pipe night` dispatches only items that are PLANNED and have a plan.approved
+  # sentinel matching the current plan (the "planned AND reviewed" gate), whose deps are
+  # already DONE at start. Each item: worktree -> CODE -> GATE -> REVIEW -> draft PR.
+  # Runs on the AI Computer only — preflight refuses if the local backend is unreachable.
+  max_items: 40                  # hard cap on items dispatched per run
+  max_blocked: 3                 # stop the whole night after this many items block
+  max_consecutive_blocked: 2     # stop after this many blocks in a row (backend-down guard)
+  token_budget: null             # unlimited — no global token ceiling (None = unmetered)
+  require_approved: true         # only dispatch items with a valid plan.approved sentinel
+  chain_review: true             # run REVIEW + draft PR per green item (--no-review to skip)
+  graph_mode: false              # off = §18 default (deps must be done at start; no merging).
+                                 # on (or `--graph`) = walk the WHOLE dependency graph in one run:
+                                 # each item's worktree is cut from an evolving `night/<ts>`
+                                 # integration branch, green items merge into it (unlocking their
+                                 # dependents mid-run), and the run ends with ONE draft PR into
+                                 # main. HITL holds — night still never merges to main itself.
+                                 # Block breakers relax: a block strands its dependents, not the run.
