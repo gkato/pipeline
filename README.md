@@ -238,5 +238,4 @@ remotes are all faked), so `pytest` needs no credentials.
 
 ## License
 
-Add a `LICENSE` file for your chosen license before publishing (MIT and Apache-2.0 are common
-choices for tooling like this), and reference it here.
+[MIT](LICENSE) © Guilherme Kato
