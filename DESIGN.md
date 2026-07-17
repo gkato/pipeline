@@ -458,7 +458,7 @@ Start at M0 on a real backlog item: it will tell you immediately whether your ta
 
 ## 18. Unattended batch dispatch — `pipe night`
 
-`pipe run` drives **one** item. `pipe night` walks an **approved, planned backlog** and dispatches it unattended — the "good night, have fun" mode: leave a reviewed queue running overnight on the AI Computer, wake up to reviewed (draft) PRs. The autonomy is legitimate only because the HITL is **front-loaded**: a human planned each item and *approved the exact plan* before night touches it. Night never plans, never reviews *plans*, and never merges.
+`pipe run` drives **one** item. `pipe night` walks an **approved, planned backlog** and dispatches it unattended — the "good night, have fun" mode: leave a reviewed queue running overnight on the machine hosting your local model, wake up to reviewed (draft) PRs. The autonomy is legitimate only because the HITL is **front-loaded**: a human planned each item and *approved the exact plan* before night touches it. Night never plans, never reviews *plans*, and never merges.
 
 **The approval gate (the "planned AND reviewed" contract).** `PLANNED` means only that a plan exists — not that a human blessed it. So an item is night-eligible only when `pipe plan-review <ID> --approve` has written `runs/<id>/plan.approved`, a sentinel carrying the SHA-256 of `plan.json`. Re-planning changes the hash and **silently invalidates the approval** — you cannot approve one plan and have night run a different one.
 
@@ -468,7 +468,7 @@ Start at M0 on a real backlog item: it will tell you immediately whether your ta
 
 **Ceilings & circuit breaker (§12 cost discipline).** One night run is bounded by `max_items`, a `token_budget` (v1 meters summed plan `est_output_tokens`), `max_blocked` (total), and `max_consecutive_blocked` — the important one: N blocks in a row means something is systemically wrong (backend down), so stop before burning the budget on the rest. Unlike a single-objective overnight loop, backlog items are independent, so the default is **continue-past-blocked**, not abort-on-first-failure.
 
-**Preflight (runs on the AI Computer, not a laptop).** Before dispatching, night refuses unless: `main` is clean, the local-model backend answers on `/models` (the concrete "this is the GB10" check — a laptop with no backend fails here), and — if chaining review — the Claude CLI is available. It fails early, never mid-run. Each run drops a journal at `runs/night-<ts>/summary.{json,md}`.
+**Preflight (needs a running local backend).** Before dispatching, night refuses unless: `main` is clean, the local-model backend answers on `/models` (the concrete "the backend is up" check — a machine with no local model server fails here), and — if chaining review — the Claude CLI is available. It fails early, never mid-run. Each run drops a journal at `runs/night-<ts>/summary.{json,md}`.
 
 ---
 

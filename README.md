@@ -1,116 +1,242 @@
-# Pipeline — a domain-agnostic dev orchestration harness
+# Pipeline
 
-Concrete scaffolding for the pipeline in [`DESIGN.md`](DESIGN.md).
-**Claude plans + writes tests + reviews; a local model implements; a deterministic harness judges.**
+**A local-first dev orchestration harness.** Claude plans the work and writes the tests, a
+**local model** writes the implementation, and a **deterministic gate** (your test/lint/type suite)
+is the source of truth for "is it correct." The expensive cloud model is used only where judgment
+matters — planning and review — while the bulk coding runs on a model on your own machine.
 
-This repo **is** the harness — nothing here is tied to any particular product or domain. Run it
-directly at the repo root (backlog, config, runs all live here), or vendor it into a target repo.
-See [Using it on a project](#using-it-on-a-project).
+```
+backlog item ──▶ PLAN ──▶ [plan-review] ──▶ CODE ──▶ GATE ──▶ REVIEW ──▶ draft PR
+                (Claude)      (human)       (local)  (tests)  (Claude)   (human merges)
+                 writes                      writes   judge    fixes +
+                 tasks+tests                 code             sign-off
+```
 
-## Status of each file
+- **Domain-agnostic** — nothing here is tied to a product, language, or industry. What to build,
+  which docs to align to, and which gates to run are all configuration.
+- **Envelope-driven** — the planner breaks a feature into tasks small enough for a local model to
+  complete in one shot (a bounded output budget), so cheap hardware can carry the load.
+- **Human-in-the-loop by design** — a human approves each plan before code is written, and every PR
+  opens as a **draft**. The harness never merges.
+- **Backend-agnostic** — the coder talks to any OpenAI-compatible `/v1` endpoint (LM Studio, vLLM,
+  llama.cpp, Ollama, TGI, …).
 
-| File | State | Design ref |
+See [`DESIGN.md`](DESIGN.md) for the full rationale and architecture.
+
+---
+
+## Requirements
+
+| Tool | Needed for | Notes |
 |---|---|---|
-| `schemas.py` | ✅ implemented — Plan / Task / Gate / TaskResult / BacklogItem + helpers | §6, §14-16 |
-| `config.yaml` | ✅ implemented — backend, envelope, gates, claude, plan budget, escalation, paths | §2, §9, §10, §11, §12 |
-| `store.py` | ✅ implemented — backlog parse/dump, ready-items, run persistence | §14, §6 |
-| `gates.py` | ✅ implemented — fail-fast subprocess gate runner + template render | §9 |
-| `refdoc.py` | ✅ implemented — idempotent upsert of the living `PROJECT_REFERENCE.md` | §14 |
-| `policy.py` | ✅ implemented — pure governance: plan-budget split + escalation-block decision | §11, §12 |
-| `plan_review.py` | ✅ implemented — deterministic plan→HTML render (Mermaid DAG) + pinned lavish annotator wrapper | §5 |
-| `worktree.py` | ✅ implemented — git-model dispatch plumbing: on-`main` guard + per-item worktree + staged-test materialization; wired into `pipe run` | §14 |
-| `coder.py` | ✅ implemented (M1) — local/Claude coder loop: impl to pass the test, guarded retry, commit-on-green, provenance-stamped result | §8, §16 |
-| `planner.py` | 🚧 stub (M2) — Claude: feature → tasks + failing tests | §5-§7 |
-| `reviewer.py` | 🚧 stub (M2) — Claude: compliance-first review + fixes + PR | §10 |
-| `orchestrator.py` | 🟡 partial — `plan_batch` scheduler + budget/escalation controls real; per-item `run_item` stubs at the LLM stages | §5, §11, §12, §14 |
-| `cli.py` | ✅ implemented — command surface; LLM stages degrade to M0 guidance | §5 |
+| **Python 3.11+** | everything | the harness itself |
+| **git** | CODE / REVIEW | dispatch runs in per-item git worktrees |
+| A **local OpenAI-compatible LLM server** | CODE | LM Studio, vLLM, llama.cpp, Ollama, TGI — anything exposing `/v1` |
+| **Claude CLI** (`claude`) *or* an Anthropic API key | PLAN, REVIEW | `claude` on your `PATH` and authenticated, or set `claude.mode: sdk` + `ANTHROPIC_API_KEY` |
+| **GitHub CLI** (`gh`), authenticated | REVIEW | opens the draft PR |
+| **Node + pnpm** | *optional* | only if your target project has frontend (JS/TS) gates |
+| **npx** + **Figma MCP** | *optional* | only for the visual `plan-review` annotator / design-frame comparison |
 
-The implemented files carry the real contracts; the stubs raise `NotImplementedError` with the
-exact post-conditions a real implementation must satisfy. Nothing here fakes a passing stage.
+You don't need all of these to start — `list` / `new` / `show` / `gate` work with nothing but
+Python. Add the local backend when you want CODE, and the Claude CLI when you want PLAN/REVIEW.
 
-## Setup
+---
+
+## Installation
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+git clone <your-fork-url> pipeline
+cd pipeline
+
+python -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-# point config.yaml -> backend.base_url / backend.model at your loaded local model
-pytest -q            # run the harness's own test suite
+
+pytest -q                            # sanity-check the install (runs the harness's own tests)
 ```
 
-## Using it on a project
-
-Two ways to drive a target repo:
-
-**A) Run in place.** Keep this repo as-is, and set the paths in `config.yaml` (or `$PIPELINE_CONFIG`)
-to point at the target repo. Backlog/runs stay here; gate commands run against the target.
-
-**B) Vendor it in.** Copy the harness into the target repo as `.pipeline/` and run it from there:
+Add a shell alias so the commands read like the docs:
 
 ```bash
-# from the root of the repo you want to drive:
-cp -r <this-repo> .pipeline && rm -rf .pipeline/.git
-PIPELINE_CONFIG=.pipeline/config.yaml python .pipeline/cli.py list
-# and set paths.backlog_dir / runs_dir / worktrees_dir to .pipeline/backlog etc.
+alias pipe='python cli.py'
 ```
 
-Config resolves in this order: explicit `--`arg → `$PIPELINE_CONFIG` → `./config.yaml` → `config.yaml`
-next to the module. So a vendored copy Just Works if you export `PIPELINE_CONFIG` (or run from `.pipeline/`).
+Everything below assumes that alias; without it, use `python cli.py <command>`.
 
-Either way, adapt `config.yaml` to the target:
+---
 
-- `plan.governing_docs` → your project's objectives / architecture / design-system docs
-- `paths.docs_dir` / `paths.reference_doc` / `paths.adr_dir` → where specs & the living reference doc land
-- `gates.pythonpath_roots`, `gates.*`, `git.prep_commands` → your repo's source roots, gate commands, and setup
-- `review.checklist` → the review categories your domain needs (add whatever regulatory/privacy categories apply)
+## Configuration
 
-Nothing in the harness code references a specific product, domain, or industry — all of that is
-configuration.
+All behavior lives in [`config.yaml`](config.yaml). The few things you'll set first:
+
+### 1. Point the coder at your local model
+
+```yaml
+backend:
+  base_url: "http://localhost:8000/v1"   # your LM Studio / vLLM / Ollama / … endpoint
+  model: "your-loaded-model-id"
+  api_key: "sk-local"                    # local servers ignore this; keep it non-empty
+  temperature: 0.1
+```
+
+### 2. Choose how Claude runs (PLAN / REVIEW)
+
+```yaml
+claude:
+  mode: "cli"                            # uses the `claude` binary on your PATH
+  model: "claude-opus-4-8"
+  # mode: "sdk"  ->  uses the anthropic SDK + $ANTHROPIC_API_KEY (uncomment anthropic in requirements.txt)
+```
+
+### 3. Point plans at *your* project's docs
+
+The planner reads these into context and every task must cite which objective / architecture
+section it serves — this is what keeps the backlog goals-driven. Replace the placeholders in
+[`docs/architecture/`](docs/architecture) with your real docs, or repoint these keys:
+
+```yaml
+plan:
+  governing_docs:
+    - "docs/architecture/OBJECTIVES.md"
+    - "docs/architecture/ARCHITECTURE.md"
+    - "docs/architecture/DESIGN-SYSTEM.md"
+
+review:
+  checklist: ["alignment", "pii", "audit", "security", "correctness", "code_quality"]
+  # add whatever privacy / regulatory categories your domain needs
+```
+
+### 4. Gates — the deterministic judge
+
+The defaults are a Python stack (`pytest` / `ruff` / `mypy`). Change them to match your project:
+
+```yaml
+gates:
+  test: "pytest {test_file} -q"
+  lint: "ruff check {files}"
+  type: "mypy {files}"
+  pythonpath_roots: ["src"]              # source roots prepended to PYTHONPATH when gating
+```
+
+### Secrets (optional)
+
+Copy [`.env.example`](.env.example) to `.env` (gitignored) for any local-only secrets. It's loaded
+at startup; already-set environment variables win.
+
+---
+
+## Quick start
+
+```bash
+# 1. Create a backlog item (or edit backlog/ITEM-0001-ExampleFeature.md, the included template)
+pipe new "Add a /health endpoint"
+
+# 2. PLAN it — Claude interviews you, then produces envelope-sized tasks + a failing test each
+pipe plan ITEM-0002-AddAHealthEndpoint
+
+# 3. (optional) Review the plan visually before any code is written
+pipe plan-review ITEM-0002-AddAHealthEndpoint
+pipe plan-review ITEM-0002-AddAHealthEndpoint --approve      # makes it eligible for `pipe night`
+
+# 4. CODE — the local model implements each task in a worktree, gated as it goes
+pipe run ITEM-0002-AddAHealthEndpoint
+
+# 5. REVIEW — Claude reviews the whole branch diff, applies fixes, opens a DRAFT PR
+pipe review ITEM-0002-AddAHealthEndpoint
+```
+
+Or, once a set of items is planned and approved, let the whole queue run unattended:
+
+```bash
+pipe night --graph --yes      # walks the dependency graph → one draft PR into main
+```
+
+`pipe night` refuses to start unless `main` is clean, the local backend is reachable, and (if
+chaining review) the Claude CLI is available — it fails fast, never mid-run.
+
+---
 
 ## Commands
 
-Entry point: `python cli.py <command>` (add `alias pipe='python cli.py'` to taste).
+Entry point: `python cli.py <command>` (or `pipe <command>` with the alias).
 
-| Command | Stage (design §5) | Status |
-|---|---|---|
-| `pipe list` | show backlog + status | ✅ works |
-| `pipe new <TITLE> [...]` | create a backlog item (auto `ITEM-NNNN` id) | ✅ works |
-| `pipe show <ID>` | one item + its plan/run state | ✅ works |
-| `pipe rm <ID> [-y]` | delete a backlog item (confirm unless `-y`) | ✅ works |
-| `pipe plan <ID>` | PLAN — Claude → tasks + failing tests | 🚧 M2 → prints M0 steps |
-| `pipe re-plan <ID> [-m NOTE] [--run] [--fresh] [--autonomous]` | fork a missed item into `<root>-replan-NN` (original + PR preserved), seed it with the source context + a corrective note, run a **re-plan-aware interview** (shows the previous plan + figma + note; `--autonomous` skips it), then **incrementally** PLAN only the corrective delta on top of the previous attempt (`--fresh` = full rebuild). Stops at the review gate — where plan-review shows the prior plan + delta + prototype + figma (`--run` dispatches through, building on the previous attempt's unmerged branch when needed) | ✅ works |
-| `pipe plan-review <ID> [--render-only\|--stop]` | optional §5 gate — render plan → HTML + open annotator (lavish); `--stop` tears the server down | ✅ works (needs `plan.json`) |
-| `pipe run <ID> [--task TID]` | CODE — guards clean `main`, dispatches in a per-item worktree, gated per task, pushes the branch | ✅ works (needs `plan.json`; local tasks need the AI Computer) |
-| `pipe gate <ID> --task <TID>` | GATE — deterministic verify (test→lint→type→eval) | ✅ works (reads `plan.json`) |
-| `pipe review <ID>` | REVIEW + PR — Claude, compliance-first | 🚧 M2 → prints M0 steps |
-| `pipe night [--graph] [--dry-run] [--yes]` | unattended batch dispatch of the approved backlog (§18). Default: deps must be `done` at start. `--graph`: walk the WHOLE dep graph in one run via a `night/<ts>` integration branch, ending in one draft PR into `main` | ✅ works (needs approved plans; AI Computer) |
+| Command | What it does |
+|---|---|
+| `pipe list` | list backlog items + status |
+| `pipe status` | what the harness is doing right now (live run state) |
+| `pipe new <TITLE>` | create a backlog item (auto-assigns the next `ITEM-NNNN` id) |
+| `pipe show <ID>` | one item + its plan/run state |
+| `pipe rm <ID> [-y]` | delete a backlog item |
+| `pipe plan <ID> [--autonomous]` | **PLAN** — interview + Claude generates tasks & failing tests (`--autonomous` skips the interview) |
+| `pipe re-plan <ID> [-m NOTE] [--run] [--fresh]` | fork a missed item and re-plan only the corrective delta on top of the previous attempt |
+| `pipe plan-review <ID> [--approve\|--stop]` | render the plan to HTML (task-DAG + optional UI prototype) and open it for feedback; `--approve` marks it night-eligible |
+| `pipe run <ID> [--task TID]` | **CODE** — dispatch in a per-item worktree, gated per task, pushes the branch |
+| `pipe gate <ID> --task <TID>` | **GATE** — run the deterministic verify (test → lint → type → eval) |
+| `pipe review <ID>` | **REVIEW + PR** — Claude reviews the branch diff, applies fixes, opens a draft PR |
+| `pipe night [--graph] [--dry-run] [--yes]` | unattended batch dispatch of the approved, planned backlog |
+| `pipe check-tests [ID]` | scan staged failing tests for structural defects before dispatch |
 
-The stubbed stages don't crash — they print exactly what to do by hand for M0.
+Run `pipe <command> -h` for the full flag list of any command.
 
-### Typical M0 loop for one item
+---
 
-```bash
-pipe list                      # find a `ready` item
-pipe plan ITEM-001             # (today: prints steps; Claude produces plan.json + failing tests)
-pipe run ITEM-001 --task T1    # (today: prints who codes T1; hand it to your model / Claude)
-pipe gate ITEM-001 --task T1   # ✅ runs the real gates against the working tree
-pipe review ITEM-001           # (today: prints the compliance-review + PR steps)
+## Project layout
+
+```
+config.yaml            # all configuration (backend, gates, claude, paths, budgets, checklist)
+cli.py                 # command surface  ── this is what `pipe` runs
+planner.py             # PLAN   : Claude — feature → tasks + failing tests
+coder.py               # CODE   : local model (or Claude fallback) → implementation that passes the test
+gates.py               # GATE   : deterministic test/lint/type/eval runner
+reviewer.py            # REVIEW : Claude — branch-diff review, fixes, draft PR
+plan_review.py         # optional visual plan-review gate (HTML + annotator)
+worktree.py            # git-model plumbing (per-item worktrees, clean-main guard)
+schemas.py             # data contracts (Plan / Task / Gate / TaskResult / BacklogItem)
+store.py               # backlog + run persistence
+policy.py  refdoc.py   # budget/escalation governance; the living reference doc
+backlog/               # one Markdown file per work item (YAML frontmatter + description)
+docs/architecture/     # the governing docs your plans align to (placeholders — replace these)
+runs/                  # per-run state & artifacts (generated; gitignored)
+tests/                 # the harness's own test suite
 ```
 
-## M0 — do PLAN by hand first (recommended next step)
+---
 
-Before building `planner.py`/`coder.py`, validate the load-bearing assumption — **can Claude
-break a feature into envelope-sized tasks with tests a local model can pass?**
+## Using it inside another repo
 
-1. Pick a `ready` item (see `backlog/ITEM-001.md`).
-2. Ask Claude to PLAN it: produce the `Plan` (envelope-sized `Task`s) and write each task's
-   **failing test**, flagging any task whose `est_output_tokens` exceeds the envelope.
-3. Paste a task + its test into your local model; check the test goes green.
-4. Run the gates by hand: `pytest <test_file> -q`, `ruff check`, `mypy`.
+The harness can drive a target repo two ways:
 
-If tasks come out too big, fix the planning rules — that is the cheapest possible place to learn it.
+**A) Run in place.** Keep this as its own checkout and set the `paths` in `config.yaml` (or
+`$PIPELINE_CONFIG`) to point at the target repo. Backlog and run state stay here; gates and git
+operations run against the target.
 
-## Then automate
+**B) Vendor it in.** Copy the harness into the target repo (e.g. as `.pipeline/`) and run it there:
 
-- **M1:** `coder.py` retry loop against your backend (biggest value, smallest risk).
-- **M2:** `planner.py` + `reviewer.py` + auto-PR.
-- **M3:** eval-gate integration, resumable runs, escalation-to-Claude.
+```bash
+cp -r pipeline .pipeline && rm -rf .pipeline/.git
+PIPELINE_CONFIG=.pipeline/config.yaml python .pipeline/cli.py list
+# then set paths.backlog_dir / runs_dir / worktrees_dir under .pipeline/ in config.yaml
+```
+
+Config is resolved in this order: explicit arg → `$PIPELINE_CONFIG` → `./config.yaml` → a
+`config.yaml` next to the module. A vendored copy works as soon as `PIPELINE_CONFIG` is exported.
+
+---
+
+## Development
+
+```bash
+pytest -q            # full test suite
+ruff check .         # lint
+```
+
+Contributions welcome — please keep the deterministic contracts intact and add a test for any new
+stage behavior. The test suite runs entirely offline (Claude, the local backend, `gh`, and git
+remotes are all faked), so `pytest` needs no credentials.
+
+---
+
+## License
+
+Add a `LICENSE` file for your chosen license before publishing (MIT and Apache-2.0 are common
+choices for tooling like this), and reference it here.

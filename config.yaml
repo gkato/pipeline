@@ -184,7 +184,7 @@ night:
   # have fun"). `pipe night` dispatches only items that are PLANNED and have a plan.approved
   # sentinel matching the current plan (the "planned AND reviewed" gate), whose deps are
   # already DONE at start. Each item: worktree -> CODE -> GATE -> REVIEW -> draft PR.
-  # Runs on the AI Computer only — preflight refuses if the local backend is unreachable.
+  # Needs a reachable local backend — preflight refuses if the local backend is unreachable.
   max_items: 40                  # hard cap on items dispatched per run
   max_blocked: 3                 # stop the whole night after this many items block
   max_consecutive_blocked: 2     # stop after this many blocks in a row (backend-down guard)

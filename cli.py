@@ -836,8 +836,8 @@ def cmd_review(args, config) -> int:
 # night — unattended batch dispatch of an approved backlog (design §18)
 # --------------------------------------------------------------------------- #
 def _backend_reachable(config: dict) -> bool:
-    """True if the local-model backend answers on /models — the concrete "this is the AI
-    Computer" check (a laptop with no GB10 backend fails here)."""
+    """True if the local-model backend answers on /models — the concrete "the backend is up"
+    check (a machine with no local model server running fails here)."""
     import urllib.request
 
     backend = config.get("backend", {})
@@ -889,7 +889,7 @@ def _supersede_night_prs(config: dict, keep_branch: str) -> None:
 
 def _night_preflight(config: dict, *, chain_review: bool) -> str | None:
     """Refuse to start a night run unless it can actually complete: clean `main`, a reachable
-    local backend (the AI Computer), and — if chaining review — an available Claude CLI. Fail
+    local backend, and — if chaining review — an available Claude CLI. Fail
     early with a message, never mid-run."""
     import worktree
 
@@ -901,7 +901,7 @@ def _night_preflight(config: dict, *, chain_review: bool) -> str | None:
     if not _backend_reachable(config):
         return (
             f"local model backend unreachable at {config.get('backend', {}).get('base_url')!r} — "
-            "dispatch runs on the AI Computer (GB10), not a laptop"
+            "start your local model server (or point backend.base_url at it) before dispatching"
         )
     if chain_review and not _claude_available(config):
         return "chain_review is on but the Claude CLI is not on PATH — REVIEW needs it"
